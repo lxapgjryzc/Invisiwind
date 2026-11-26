@@ -3,13 +3,17 @@ use std::error;
 use tracing::{debug, warn};
 use windows::{
     Win32::{
-        Foundation::{HWND, LPARAM, TRUE, WPARAM},
+        Foundation::{CloseHandle, HWND, LPARAM, TRUE, WPARAM},
         Graphics::{
             Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute},
             Gdi::{
                 BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, DeleteObject, GetDC,
                 GetDIBits, GetObjectW, ReleaseDC,
             },
+        },
+        System::Threading::{
+            OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+            QueryFullProcessImageNameW,
         },
         UI::WindowsAndMessaging::{
             EnumWindows, GCLP_HICONSM, GET_CLASS_LONG_INDEX, GWL_EXSTYLE, GetIconInfo,
@@ -18,7 +22,7 @@ use windows::{
             WDA_NONE, WM_GETICON, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
         },
     },
-    core::BOOL,
+    core::{BOOL, PWSTR},
 };
 
 /// `GetClassLongPtrW` exists only on 64-bit Windows. On 32-bit the pointer-sized accessor *is*
@@ -38,7 +42,35 @@ pub struct WindowInfo {
     pub hwnd: u32,
     pub title: String,
     pub pid: u32,
+    /// Lowercased executable file name, empty if the process could not be queried.
+    pub exe: String,
     pub hidden: bool,
+}
+
+/// Lowercased executable file name of `pid` (e.g. `obs64.exe`), or an empty string if the
+/// process can't be queried.
+fn process_exe_name(pid: u32) -> String {
+    let Ok(handle) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }) else {
+        return String::new();
+    };
+
+    let mut buf = [0u16; 1024];
+    let mut len = buf.len() as u32;
+    let result = unsafe {
+        QueryFullProcessImageNameW(
+            handle,
+            PROCESS_NAME_WIN32,
+            PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        )
+    };
+    let _ = unsafe { CloseHandle(handle) };
+    if result.is_err() {
+        return String::new();
+    }
+
+    let path = String::from_utf16_lossy(&buf[..len as usize]);
+    path.rsplit('\\').next().unwrap_or_default().to_lowercase()
 }
 
 #[tracing::instrument]
@@ -178,6 +210,7 @@ unsafe extern "system" fn enum_windows_proc(hwnd: HWND, lparam: LPARAM) -> BOOL 
         hwnd: hwnd.0 as u32,
         title,
         pid,
+        exe: process_exe_name(pid),
         hidden,
     });
 

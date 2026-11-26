@@ -5,6 +5,7 @@ mod delegate;
 mod gui;
 mod native;
 mod remote;
+mod whitelist;
 
 use std::env;
 use std::process::ExitCode;

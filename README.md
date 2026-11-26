@@ -56,6 +56,10 @@ No
 
 Yes! In the zip bundle you'll find a AutoHotkey script that hides windows when you press Ctrl+J. Feel free to customize.
 
+#### Can I hide everything except a few apps? (whitelist mode)
+
+Yes. Switch the GUI to **Whitelist**: every window is hidden from capture except those of the checked apps. Apps are matched by executable name (e.g. `obs64.exe`), and windows that open later are hidden automatically within about half a second. The mode and list are saved to `%APPDATA%\Invisiwind\whitelist.txt` and re-applied on the next launch. Switching back to **Hide selected** un-hides the windows whitelist mode hid.
+
 ## Contributing
 
 Feel free to open an issue/PR if you find a bug or would like to contribute!

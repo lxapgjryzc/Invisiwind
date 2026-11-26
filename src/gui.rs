@@ -1,4 +1,6 @@
 use crate::native::{self, WindowInfo};
+use crate::whitelist;
+use crossbeam_channel::RecvTimeoutError;
 use eframe::{
     Renderer,
     egui::{
@@ -9,10 +11,11 @@ use eframe::{
 use image::{GenericImageView, ImageFormat, ImageReader};
 use std::thread;
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap, HashSet},
     sync::{Arc, Mutex},
+    time::Duration,
 };
-use std::{io::Cursor, mem};
+use std::{io::Cursor, mem, path::PathBuf};
 use tracing::{debug, error, info};
 use windows_capture::{
     capture::{CaptureControl, Context, GraphicsCaptureApiHandler},
@@ -33,6 +36,96 @@ enum CaptureWorkerEvent {
 enum InjectorWorkerEvent {
     Update,
     PerformOp(u32, u32, bool, Option<bool>),
+    /// Turns whitelist enforcement on with the given policy, or off with `None`.
+    SetWhitelist(Option<WhitelistPolicy>),
+}
+
+#[derive(Debug, Clone)]
+struct WhitelistPolicy {
+    allowed: BTreeSet<String>,
+    hide_from_taskbar: bool,
+}
+
+/// How often whitelist mode rescans for new windows to hide.
+const ENFORCE_INTERVAL: Duration = Duration::from_millis(500);
+
+/// Runs on the injector worker thread and keeps every window's capture state in line with the
+/// whitelist policy.
+#[derive(Default)]
+struct Enforcer {
+    policy: Option<WhitelistPolicy>,
+    /// hwnd -> pid of the windows this enforcer hid, so leaving whitelist mode can restore them.
+    hidden_by_us: HashMap<u32, u32>,
+    /// Windows whose affinity could not be changed (e.g. elevated processes). Skipped until
+    /// the policy changes, so a failing window isn't retried every tick.
+    failed: HashSet<u32>,
+}
+
+impl Enforcer {
+    fn set_policy(&mut self, policy: Option<WhitelistPolicy>) {
+        if policy.is_none() {
+            let taskbar = match &self.policy {
+                Some(old) if old.hide_from_taskbar => Some(false),
+                _ => None,
+            };
+            for (hwnd, pid) in self.hidden_by_us.drain() {
+                if let Err(error) =
+                    native::Injector::set_window_props_with_pid(pid, hwnd, false, taskbar)
+                {
+                    error!("Failed to restore {:#x}: {:?}", hwnd, error);
+                }
+            }
+        }
+        self.policy = policy;
+        self.failed.clear();
+    }
+
+    /// Hides every window not on the whitelist and shows every window on it, then returns the
+    /// resulting window list.
+    fn enforce(&mut self) -> Vec<WindowInfo> {
+        let windows = native::get_top_level_windows();
+        let Some(policy) = &self.policy else {
+            return windows;
+        };
+
+        let live: HashSet<u32> = windows.iter().map(|w| w.hwnd).collect();
+        self.hidden_by_us.retain(|hwnd, _| live.contains(hwnd));
+        self.failed.retain(|hwnd| live.contains(hwnd));
+
+        let mut changes: HashMap<(u32, bool), Vec<u32>> = HashMap::new();
+        for window in &windows {
+            let hide = !policy.allowed.contains(&window.exe);
+            if window.hidden != hide && !self.failed.contains(&window.hwnd) {
+                changes
+                    .entry((window.pid, hide))
+                    .or_default()
+                    .push(window.hwnd);
+            }
+        }
+
+        if changes.is_empty() {
+            return windows;
+        }
+
+        for ((pid, hide), hwnds) in changes {
+            info!("whitelist: setting hidden={} on {:?} (pid {})", hide, hwnds, pid);
+            let taskbar = policy.hide_from_taskbar.then_some(hide);
+            if let Err(error) = native::Injector::set_window_props(pid, &hwnds, hide, taskbar) {
+                error!("whitelist: failed on pid {}: {:?}", pid, error);
+                self.failed.extend(&hwnds);
+            }
+            for hwnd in hwnds {
+                if hide {
+                    self.hidden_by_us.insert(hwnd, pid);
+                } else {
+                    self.hidden_by_us.remove(&hwnd);
+                }
+            }
+        }
+
+        // re-read so the list reflects what actually applied
+        native::get_top_level_windows()
+    }
 }
 
 struct ScreenCapture {
@@ -83,6 +176,7 @@ struct Gui {
     capture_recv: crossbeam_channel::Receiver<ColorImage>,
     capture_tex: Option<egui::TextureHandle>,
     hide_from_taskbar: bool,
+    whitelist: whitelist::Config,
     show_desktop_preview: bool,
     active_monitor: usize,
     icon_cache: HashMap<(u32, u32), Option<egui::TextureHandle>>,
@@ -96,15 +190,27 @@ impl Gui {
         let (sender, receiver) = crossbeam_channel::unbounded();
 
         thread::spawn(move || {
-            for event in receiver {
+            let mut enforcer = Enforcer::default();
+            loop {
+                let event = match receiver.recv_timeout(ENFORCE_INTERVAL) {
+                    Ok(event) => Some(event),
+                    Err(RecvTimeoutError::Timeout) => None,
+                    Err(RecvTimeoutError::Disconnected) => break,
+                };
+
                 match event {
-                    InjectorWorkerEvent::Update => {
+                    Some(InjectorWorkerEvent::Update) => {
                         debug!("populating");
                         let mut w = native::get_top_level_windows();
                         *windows_copy.lock().unwrap() = mem::take(&mut w);
                         debug!("populating done");
                     }
-                    InjectorWorkerEvent::PerformOp(pid, hwnd, hide_window, hide_from_taskbar) => {
+                    Some(InjectorWorkerEvent::PerformOp(
+                        pid,
+                        hwnd,
+                        hide_window,
+                        hide_from_taskbar,
+                    )) => {
                         info!("performing on op on {:?}", hwnd);
                         if let Err(error) = native::Injector::set_window_props_with_pid(
                             pid,
@@ -115,6 +221,18 @@ impl Gui {
                             error!("Failed: {:?}", error);
                         }
                     }
+                    Some(InjectorWorkerEvent::SetWhitelist(policy)) => {
+                        let disabling = policy.is_none();
+                        enforcer.set_policy(policy);
+                        if disabling {
+                            *windows_copy.lock().unwrap() = native::get_top_level_windows();
+                        }
+                    }
+                    None => (),
+                }
+
+                if enforcer.policy.is_some() {
+                    *windows_copy.lock().unwrap() = enforcer.enforce();
                 }
             }
         });
@@ -158,7 +276,7 @@ impl Gui {
             let _ = capture_event_send.send(CaptureWorkerEvent::Capture(monitors[0]));
         }
 
-        Gui {
+        let gui = Gui {
             show_desktop_preview: monitors.len() > 0,
             monitors,
             windows,
@@ -167,9 +285,32 @@ impl Gui {
             capture_recv,
             capture_tex: None,
             hide_from_taskbar: false,
+            whitelist: whitelist::Config::load(),
             active_monitor: 0,
             icon_cache: HashMap::new(),
+        };
+
+        if gui.whitelist.enabled {
+            gui.send_whitelist_policy();
         }
+
+        gui
+    }
+
+    fn send_whitelist_policy(&self) {
+        let policy = self.whitelist.enabled.then(|| WhitelistPolicy {
+            allowed: self.whitelist.allowed.clone(),
+            hide_from_taskbar: self.hide_from_taskbar,
+        });
+        self.event_sender
+            .send(InjectorWorkerEvent::SetWhitelist(policy))
+            .unwrap();
+    }
+
+    fn set_whitelist_enabled(&mut self, enabled: bool) {
+        self.whitelist.enabled = enabled;
+        self.whitelist.save();
+        self.send_whitelist_policy();
     }
 
     fn get_icon<'a>(
@@ -229,6 +370,10 @@ impl Gui {
             );
             self.event_sender.send(event).unwrap();
         }
+
+        if self.whitelist.enabled {
+            self.send_whitelist_policy();
+        }
     }
 }
 
@@ -263,6 +408,11 @@ impl eframe::App for Gui {
 
         let theme = ui.theme();
         let focused = ui.input(|i| i.focused);
+
+        // whitelist mode changes window state in the background; keep the list current
+        if focused && self.whitelist.enabled {
+            ui.ctx().request_repaint_after(ENFORCE_INTERVAL);
+        }
 
         egui::CentralPanel::default()
             .frame(egui::Frame::central_panel(&ui.style()).inner_margin(Margin::same(14)))
@@ -324,53 +474,123 @@ impl eframe::App for Gui {
                         ui.add_space(14.0);
                     }
 
-                    Self::add_section_header(
-                        ui,
-                        theme,
-                        "Hide applications",
-                        "Select the windows to hide",
-                    );
+                    let (header, desc) = if self.whitelist.enabled {
+                        (
+                            "Visible applications",
+                            "Everything except the checked apps is hidden",
+                        )
+                    } else {
+                        ("Hide applications", "Select the windows to hide")
+                    };
+                    Self::add_section_header(ui, theme, header, desc);
 
-                    for window_info in self.windows.lock().unwrap().iter_mut() {
-                        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate); // elide with "…"
+                    ui.horizontal(|ui| {
+                        let enabled = self.whitelist.enabled;
+                        if ui.selectable_label(!enabled, "Hide selected").clicked() && enabled {
+                            self.set_whitelist_enabled(false);
+                        }
+                        if ui.selectable_label(enabled, "Whitelist").clicked() && !enabled {
+                            self.set_whitelist_enabled(true);
+                        }
+                    });
+                    ui.add_space(8.0);
 
-                        let icon_atom = if let Some(texture) = Gui::get_icon(
-                            &mut self.icon_cache,
-                            ui,
-                            window_info.pid,
-                            window_info.hwnd,
-                        ) {
-                            Image::from_texture(texture)
-                                .max_height(16.0)
-                                .atom_max_width(16.0)
-                        } else {
-                            Atom::grow().atom_size(Vec2::new(16.0, 0.0))
-                        };
+                    // (exe, allowed) when a whitelist checkbox was toggled this frame
+                    let mut toggled_exe: Option<(String, bool)> = None;
+                    {
+                        let mut windows = self.windows.lock().unwrap();
+                        for window_info in windows.iter_mut() {
+                            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate); // elide with "…"
 
-                        let checkbox_label = (
-                            Atom::grow().atom_size(Vec2::new(0.0, 0.0)),
-                            icon_atom,
-                            Atom::grow().atom_size(Vec2::new(0.0, 0.0)),
-                            &window_info.title,
-                        );
-
-                        let checkbox_response =
-                            ui.checkbox(&mut window_info.hidden, checkbox_label);
-                        if checkbox_response.changed() {
-                            let hide_from_taskbar = match self.hide_from_taskbar {
-                                true => Some(window_info.hidden),
-                                false => None,
-                            };
-
-                            let event = InjectorWorkerEvent::PerformOp(
+                            let icon_atom = if let Some(texture) = Gui::get_icon(
+                                &mut self.icon_cache,
+                                ui,
                                 window_info.pid,
                                 window_info.hwnd,
-                                window_info.hidden,
-                                hide_from_taskbar,
-                            );
-                            self.event_sender.send(event).unwrap();
+                            ) {
+                                Image::from_texture(texture)
+                                    .max_height(16.0)
+                                    .atom_max_width(16.0)
+                            } else {
+                                Atom::grow().atom_size(Vec2::new(16.0, 0.0))
+                            };
+
+                            if self.whitelist.enabled {
+                                let label = if window_info.exe.is_empty() {
+                                    window_info.title.clone()
+                                } else {
+                                    format!("{} ({})", window_info.title, window_info.exe)
+                                };
+                                let checkbox_label = (
+                                    Atom::grow().atom_size(Vec2::new(0.0, 0.0)),
+                                    icon_atom,
+                                    Atom::grow().atom_size(Vec2::new(0.0, 0.0)),
+                                    label.as_str(),
+                                );
+
+                                let mut allowed =
+                                    self.whitelist.allowed.contains(&window_info.exe);
+                                let checkbox_response = ui.add_enabled(
+                                    !window_info.exe.is_empty(),
+                                    egui::Checkbox::new(&mut allowed, checkbox_label),
+                                );
+                                if checkbox_response.changed() {
+                                    toggled_exe = Some((window_info.exe.clone(), allowed));
+                                }
+                            } else {
+                                let checkbox_label = (
+                                    Atom::grow().atom_size(Vec2::new(0.0, 0.0)),
+                                    icon_atom,
+                                    Atom::grow().atom_size(Vec2::new(0.0, 0.0)),
+                                    &window_info.title,
+                                );
+
+                                let checkbox_response =
+                                    ui.checkbox(&mut window_info.hidden, checkbox_label);
+                                if checkbox_response.changed() {
+                                    let hide_from_taskbar = match self.hide_from_taskbar {
+                                        true => Some(window_info.hidden),
+                                        false => None,
+                                    };
+
+                                    let event = InjectorWorkerEvent::PerformOp(
+                                        window_info.pid,
+                                        window_info.hwnd,
+                                        window_info.hidden,
+                                        hide_from_taskbar,
+                                    );
+                                    self.event_sender.send(event).unwrap();
+                                }
+                            }
+                            ui.add_space(2.0);
                         }
-                        ui.add_space(2.0);
+
+                        // whitelisted apps with no open window, so they can still be removed
+                        if self.whitelist.enabled {
+                            let running: HashSet<&str> =
+                                windows.iter().map(|w| w.exe.as_str()).collect();
+                            for exe in &self.whitelist.allowed {
+                                if running.contains(exe.as_str()) {
+                                    continue;
+                                }
+                                let label = format!("{exe} (not running)");
+                                let mut allowed = true;
+                                if ui.checkbox(&mut allowed, label.as_str()).changed() {
+                                    toggled_exe = Some((exe.clone(), false));
+                                }
+                                ui.add_space(2.0);
+                            }
+                        }
+                    }
+
+                    if let Some((exe, allowed)) = toggled_exe {
+                        if allowed {
+                            self.whitelist.allowed.insert(exe);
+                        } else {
+                            self.whitelist.allowed.remove(&exe);
+                        }
+                        self.whitelist.save();
+                        self.send_whitelist_policy();
                     }
                     ui.add_space(10.0);
                     ui.collapsing("Advanced settings", |ui| {
@@ -436,11 +656,6 @@ pub fn start() {
                 ))),
             );
 
-            fonts.families.insert(
-                FontFamily::Name("Inter_18pt-Regular".into()),
-                vec!["Inter_18pt-Regular".to_owned()],
-            );
-
             fonts.font_data.insert(
                 "Inter_18pt-Bold".to_owned(),
                 Arc::new(FontData::from_static(include_bytes!(
@@ -448,10 +663,27 @@ pub fn start() {
                 ))),
             );
 
-            fonts.families.insert(
-                FontFamily::Name("Inter_18pt-Bold".into()),
-                vec!["Inter_18pt-Bold".to_owned()],
-            );
+            // Inter has no CJK glyphs; fall back to a system font so such window titles render.
+            let cjk_font = ["msyh.ttc", "simsun.ttc"].iter().find_map(|name| {
+                let windir = std::env::var_os("WINDIR")?;
+                std::fs::read(PathBuf::from(windir).join("Fonts").join(name)).ok()
+            });
+            let mut fallbacks = Vec::new();
+            if let Some(bytes) = cjk_font {
+                fonts
+                    .font_data
+                    .insert("cjk".to_owned(), Arc::new(FontData::from_owned(bytes)));
+                fallbacks.push("cjk".to_owned());
+            }
+
+            for name in ["Inter_18pt-Regular", "Inter_18pt-Bold"] {
+                let mut family = vec![name.to_owned()];
+                family.extend(fallbacks.iter().cloned());
+                fonts.families.insert(FontFamily::Name(name.into()), family);
+            }
+            if let Some(proportional) = fonts.families.get_mut(&FontFamily::Proportional) {
+                proportional.extend(fallbacks.iter().cloned());
+            }
 
             cc.egui_ctx.set_fonts(fonts);
 
