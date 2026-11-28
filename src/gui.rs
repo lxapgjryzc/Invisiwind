@@ -272,12 +272,8 @@ impl Gui {
 
         let monitors = Monitor::enumerate().unwrap_or_default();
 
-        if monitors.len() > 0 {
-            let _ = capture_event_send.send(CaptureWorkerEvent::Capture(monitors[0]));
-        }
-
         let gui = Gui {
-            show_desktop_preview: monitors.len() > 0,
+            show_desktop_preview: false,
             monitors,
             windows,
             event_sender: sender,
